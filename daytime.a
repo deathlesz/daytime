@@ -1,0 +1,260 @@
+global _start
+
+%include "options.a"
+%include "syscalls.a"
+
+%macro ERROR 1
+    lea r14, [%1_error.data]
+    mov r15, qword [%1_error.length]
+%endmacro
+
+section .text
+_start:
+    mov rax, SYS_SOCKET
+    mov rdi, AF_INET ; TCP
+    mov rsi, SOCK_STREAM
+    mov rdx, 0
+    syscall
+
+    ; if error
+    ERROR socket
+    cmp rax, -1
+    je exit_with_error
+
+    ; save for later
+    mov r12, rax
+
+    ; bind the socket to IPv4 address
+    mov rdi, rax
+    mov rax, SYS_BIND
+    mov rsi, socket_addr
+    mov rdx, 16
+    syscall
+
+    ; if error
+    ERROR bind
+    test rax, rax
+    jnz close_socket_and_exit_with_error
+
+    ; start listening on the socket
+    mov rax, SYS_LISTEN 
+    mov rdi, r12
+    mov rsi, 0xFF ; backlog size, 255 is fine
+    syscall
+
+    ; if error
+    ERROR listen
+    test rax, rax
+    jnz close_socket_and_exit_with_error
+
+accept_loop:
+    ; accept connection or block
+    mov rax, SYS_ACCEPT
+    mov rdi, r12
+    mov rsi, socket_addr_inc.data
+    mov dword [socket_addr_inc.length], 16
+    mov rdx, socket_addr_inc.length
+    syscall
+
+    ; if error, retry
+    cmp rax, -1
+    je accept_loop
+
+    ; save for later
+    mov r13, rax
+
+    ; get curent date
+    call fn_get_date
+
+    ; if error, close connection
+    ERROR date
+    cmp rax, -1
+    je accept_loop.close
+
+    ; send a response
+    mov rdx, rax
+    mov rdi, r13
+    mov rax, SYS_SENDTO
+    mov rsi, date_string
+    mov r10, 0
+    mov r8, 0
+    mov r9, 0
+    syscall
+
+accept_loop.close:
+    ; close connection
+    mov rax, SYS_CLOSE
+    mov rdi, r13
+    syscall
+
+    jmp accept_loop
+
+fn_get_date:
+    ; open a pipe to get date from stdout
+    mov rax, SYS_PIPE 
+    mov rdi, pipe_fd
+    syscall
+
+    ; if no error
+    cmp rax, -1
+    jne get_date.is_ok
+
+    ; -1 is an error code
+    mov rax, -1
+    ret
+
+get_date.is_ok:
+    ; create a child process
+    mov rax, SYS_FORK 
+    syscall
+
+    ; if currently executing process is a child
+    test rax, rax
+    jz get_date.is_child
+
+    ; otherwise, wait for child to terminate
+    mov rdi, rax
+    mov rax, SYS_WAIT4
+    mov rsi, 0
+    mov rdx, 0
+    mov r10, 0
+    syscall
+
+    ; close write end of the pipe to avoid blocking the read
+    mov rax, SYS_CLOSE
+    mov rdi, [pipe_fd.write]
+    syscall
+
+    ERROR date
+    cmp rax, -1
+    je get_date.exit_with_error
+
+    ; prepare read syscall
+    mov rax, SYS_READ
+    mov rdi, [pipe_fd.read]
+    mov rdx, 99
+
+    ; reset length counter
+    mov rbx, 0
+
+get_date.read:
+    lea rsi, [date_string + rbx]
+    syscall
+
+    ; if EOF, return
+    cmp rax, 0
+    je get_date.date_read
+
+    ; and increase length by # of bytes read
+    add rbx, rax
+
+    ; otherwise read again
+    mov rax, SYS_READ
+    jmp get_date.read
+
+get_date.date_read:
+    mov byte [date_string + rbx], 0
+    mov rax, rbx
+    ret
+
+get_date.exit_with_error:
+    mov rax, -1
+    ret
+
+get_date.is_child:
+    ; close read end of pipe
+    mov rax, SYS_CLOSE
+    mov rdi, [pipe_fd.read]
+    syscall
+
+    ; replace stdout(1) with our pipe
+    mov rax, SYS_DUP2
+    mov rdi, [pipe_fd.write]
+    mov rsi, 1
+    syscall
+
+    ; close old stdout
+    mov rax, SYS_CLOSE
+    mov rdi, [pipe_fd.write]
+    syscall
+
+    ; run date command
+    mov rax, SYS_EXECVE
+    mov rdi, date.path
+    mov rsi, date.argv
+    mov rdx, 0
+    syscall
+
+get_date.exit_child:
+    mov rax, SYS_EXIT
+    mov rdi, 2
+    syscall
+
+close_socket_and_exit_with_error:
+    ; close socket
+    mov rax, SYS_CLOSE
+    mov rdi, r12
+    syscall
+
+; fallthrough to printing error message
+exit_with_error:
+    mov rax, SYS_WRITE
+    mov rdi, 2
+    mov rsi, r14
+    mov rdx, r15
+    syscall
+
+    mov rax, SYS_EXIT
+    mov rdi, 1
+    syscall
+
+exit:
+    mov rax, SYS_CLOSE
+    mov rdi, r12
+    syscall
+
+    mov rax, SYS_EXIT
+    mov rdi, 0
+    syscall
+
+section .bss
+    socket_addr_inc:
+        .data resb 8
+        .length resd 1
+    pipe_fd:
+        .read resd 1
+        .write resd 1
+    date_string resb 100
+
+section .rodata
+    socket_addr:
+        .sin_family dw AF_INET
+        .sin_port dw DAYTIME_BIND_PORT
+        .sin_addr dd DAYTIME_BIND_ADDR
+        .sin_zero dq 0
+
+    message:
+        .data db "Hello, world!", 0xA
+        .length dq $ - message.data
+
+    date:
+        .path db "/usr/bin/date", 0x0
+        .argv:
+            dq date.argv1
+            dq date.argv2
+            dq 0x0
+        .argv1 db "/usr/bin/date", 0x0
+        .argv2 db "+%A, %B %d, %Y %_H:%M:%S-%Z", 0x0
+
+    socket_error:
+        .data db "failed to create socket", 0xA
+        .length dq $ - socket_error.data
+    bind_error:
+        .data db "failed to bind to address", 0xA
+        .length dq $ - bind_error.data
+    listen_error:
+        .data db "failed to start listening", 0xA
+        .length dq $ - listen_error.data
+    date_error:
+        .data db "failed to get date", 0xA
+        .length dq $ - date_error.data

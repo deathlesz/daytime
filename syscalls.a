@@ -1,0 +1,17 @@
+%define SYS_READ 0
+%define SYS_WRITE 1
+%define SYS_CLOSE 3
+%define SYS_PIPE 22
+%define SYS_DUP2 33
+%define SYS_SOCKET 41
+%define SYS_ACCEPT 43
+%define SYS_SENDTO 44
+%define SYS_BIND 49
+%define SYS_LISTEN 50
+%define SYS_FORK 57
+%define SYS_EXECVE 59
+%define SYS_EXIT 60
+%define SYS_WAIT4 61
+
+%define SOCK_STREAM 1
+%define AF_INET 2
